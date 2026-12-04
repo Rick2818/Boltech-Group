@@ -138,6 +138,8 @@ const databaseHealthReason={
  PIPELINE_DATABASE_AUTH_REQUIRED:'DATABASE_AUTH_REQUIRED',
  PIPELINE_DATABASE_TIMEOUT:'DATABASE_TIMEOUT',
  PIPELINE_DATABASE_NETWORK:'DATABASE_NETWORK_UNAVAILABLE',
+ PIPELINE_DATABASE_REDIRECT:'DATABASE_REDIRECT_BLOCKED',
+ PIPELINE_DATABASE_UPSTREAM:'DATABASE_UPSTREAM_UNAVAILABLE',
  PIPELINE_DATABASE_SCHEMA:'DATABASE_SCHEMA_UNAVAILABLE'
 };
 export function createPipelineStore(env,fetchFn=fetch){
@@ -149,10 +151,12 @@ export function createPipelineStore(env,fetchFn=fetch){
   const headers={apikey:key,'Content-Type':'application/json'};
   // Supabase secret-format keys belong in apikey, not in a JWT Bearer header.
   if(!key.startsWith('sb_secret_'))headers.Authorization='Bearer '+key;
-  try{response=await fetchFn(pipelineBase(env)+'/rest/v1/'+path,{method:body?'POST':'GET',redirect:'error',signal:AbortSignal.timeout(10000),
+  try{response=await fetchFn(pipelineBase(env)+'/rest/v1/'+path,{method:body?'POST':'GET',redirect:'manual',signal:AbortSignal.timeout(10000),
    headers,...(body?{body:JSON.stringify(body)}:{})});}
   catch(error){pipelineFail(error?.name==='TimeoutError'||error?.name==='AbortError'?'PIPELINE_DATABASE_TIMEOUT':'PIPELINE_DATABASE_NETWORK');}
   if(!response.ok){
+   if(response.type==='opaqueredirect'||(response.status>=300&&response.status<400))pipelineFail('PIPELINE_DATABASE_REDIRECT');
+   if(response.status>=500)pipelineFail('PIPELINE_DATABASE_UPSTREAM');
    const data=await response.json().catch(()=>({}));
    if(data?.message==='STALE_VERSION')pipelineFail('STALE_VERSION',409);
    if([401,403].includes(response.status))pipelineFail('PIPELINE_DATABASE_AUTH_REQUIRED');
@@ -178,7 +182,21 @@ export async function pipelineHealth(env,{fetchFn=fetch}={}){
  const state=pipelineReadiness(env);
  if(!state.ready)return pipelineJSON({...state,databaseConnected:false},503);
  try{await createPipelineStore(env,fetchFn).probe();return pipelineJSON({...state,databaseConnected:true});}
- catch(error){return pipelineJSON({...state,databaseConnected:false,reason:databaseHealthReason[error.message]||'DATABASE_UNAVAILABLE'},503);}
+ catch(error){
+  const reason=databaseHealthReason[error.message]||'DATABASE_UNAVAILABLE';
+  let unauthenticatedProbeResponded;
+  // Diagnose reachability without disclosing headers, keys, URLs or records.
+  // The fixed gateway should answer an unauthenticated request (normally 401).
+  // Never follow redirects or attach a credential to this diagnostic.
+  if(reason==='DATABASE_NETWORK_UNAVAILABLE'||reason==='DATABASE_TIMEOUT'){
+   try{
+    const probe=await fetchFn(pipelineBase(env)+'/rest/v1/',{method:'GET',redirect:'manual',signal:AbortSignal.timeout(2500)});
+    unauthenticatedProbeResponded=probe.type!=='opaqueredirect'&&probe.status>=200&&probe.status<600;
+    if(probe.body)await probe.body.cancel();
+   }catch{unauthenticatedProbeResponded=false;}
+  }
+  return pipelineJSON({...state,databaseConnected:false,reason,...(typeof unauthenticatedProbeResponded==='boolean'?{unauthenticatedProbeResponded}:{})},503);
+ }
 }
 async function pipelineInput(request,max=16000){
  if(Number(request.headers.get('Content-Length'))>max)pipelineFail('REQUEST_TOO_LARGE',413);

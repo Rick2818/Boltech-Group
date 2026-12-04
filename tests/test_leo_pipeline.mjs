@@ -86,7 +86,7 @@ test('anonymous access, cross-origin requests and malicious input cannot authori
 test('provider transport rejects redirects and never exposes credentials in errors',async()=>{
  const f=fixture();let call;
  const store=createPipelineStore({...f.env,SUPABASE_URL:'https://attacker.example'},async(url,options)=>{call={url,options};return new Response(JSON.stringify({message:'secret contents'}),{status:500});});
- await assert.rejects(store.read(id()),/PIPELINE_DATABASE_UNAVAILABLE/);assert.equal(call.options.redirect,'error');assert.ok(call.url.startsWith(f.env.SUPABASE_URL+'/rest/v1/'));
+ await assert.rejects(store.read(id()),/PIPELINE_DATABASE_UPSTREAM/);assert.equal(call.options.redirect,'manual');assert.ok(call.url.startsWith(f.env.SUPABASE_URL+'/rest/v1/'));
 });
 test('voluntary proposal form uses the same canonical dossier and preserves optional contact fields',async()=>{
  const f=fixture(),requestId=id();
@@ -189,4 +189,24 @@ test('owner list flags matching email and need in current active sample without 
  assert.deepEqual(data.records.find(r=>r.id===base.id).duplicateCandidates,[duplicate.id]);
  assert.deepEqual(data.records.find(r=>r.id===separate.id).duplicateCandidates,[]);
  assert.equal(f.records.size,3);assert.equal(f.events.size,0);
+});
+
+test('health never forwards credentials on a redirect and can distinguish bare gateway reachability',async()=>{
+ const f=fixture(),calls=[];
+ const redirect=await pipelineHealth(f.env,{fetchFn:async(url,options)=>{
+  calls.push({url,options});
+  return new Response(null,{status:307,headers:{Location:'https://unrelated.example/'}});
+ }});
+ assert.equal((await redirect.json()).reason,'DATABASE_REDIRECT_BLOCKED');assert.equal(calls.length,1);
+ assert.equal(calls[0].options.redirect,'manual');
+ calls.length=0;
+ const network=await pipelineHealth(f.env,{fetchFn:async(url,options)=>{
+  calls.push({url,options});
+  if(calls.length===1)throw new TypeError('network failure');
+  return new Response(null,{status:401});
+ }});
+ const body=await network.json();
+ assert.equal(body.reason,'DATABASE_NETWORK_UNAVAILABLE');assert.equal(body.unauthenticatedProbeResponded,true);
+ assert.equal(calls[1].options.headers,undefined);
+ assert.match(calls[1].url,/\.supabase\.co\/rest\/v1\/$/);
 });
