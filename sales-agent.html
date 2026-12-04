@@ -48,6 +48,7 @@ const message=(es,en)=>language==='es'?es:en;
 const localizedMessages=new Map();
 function localizedText(el,es,en){const rendered=message(es,en);el.textContent=rendered;localizedMessages.set(el,{es,en,rendered});}
 function refreshLocalizedMessages(){for(const [el,entry] of localizedMessages){if(!el.isConnected||el.textContent!==entry.rendered){localizedMessages.delete(el);continue;}localizedText(el,entry.es,entry.en);}}
+function updateMicLabel(){mic.textContent=playing?message('🎙️ Interrumpir y hablar','🎙️ Interrupt and speak'):autoListen?message('Detener micrófono','Stop microphone'):message('🎙️ Micrófono','🎙️ Microphone');}
 function clearRestart(){clearTimeout(restartTimer);restartTimer=null;}
 function disableListening(reason=''){
   autoListen=false;clearRestart();stopVoice();
@@ -71,6 +72,7 @@ function stopLeoSpeech(){
   player.pause();
   if(objectUrl){player.removeAttribute('src');URL.revokeObjectURL(objectUrl);objectUrl=null;}
   playing=false;
+  updateMicLabel();
   document.querySelector('.mascot').classList.remove('speaking');
 }
 function stopVoice(){clearRestart();if(listening){try{recognition.abort();}catch{}}}
@@ -85,6 +87,7 @@ async function speak(text){
   stopLeoSpeech();
   const request=generation;
   playing=true;
+  updateMicLabel();
   stopVoice();
   const controller=new AbortController();speechRequest=controller;
   const timeout=setTimeout(()=>controller.abort(),20000);
@@ -140,7 +143,9 @@ if(SpeechRecognition){
     scheduleListening(heardSpeech?700:1500*2**(emptyEnds-1));
   };
   mic.onclick=()=>{
-    unlockLeoAudio();autoListen=!autoListen;
+    unlockLeoAudio();
+    if(playing){stopLeoSpeech();autoListen=true;emptyEnds=0;mic.setAttribute('aria-pressed','true');updateLanguageControls();startAutoListening();return;}
+    autoListen=!autoListen;
     mic.setAttribute('aria-pressed',String(autoListen));updateLanguageControls();
     if(autoListen){emptyEnds=0;voiceStatus.textContent='';stopLeoSpeech();startAutoListening();}else stopVoice();
   };
@@ -393,7 +398,7 @@ async function registerObjective(description,criteria){
 }
 const startText={es:'Hola, soy Leo. Qué gusto saludarte. Cuéntame, ¿en qué te puedo ayudar?',en:'Hi, I’m Leo. It’s lovely to meet you. Tell me, how can I help?'};
 function add(text,who){const p=document.createElement('div');p.className='line '+(who==='user'?'user':'agent');p.textContent=text;chat.appendChild(p);p.scrollIntoView({block:'nearest'})}
-function updateLanguageControls(){updateLeoToolsLanguage();mic.textContent=autoListen?message('Detener micrófono','Stop microphone'):message('🎙️ Micrófono','🎙️ Microphone');document.getElementById('heading').textContent=language==='es'?'Habla con Leo':'Talk to Leo';send.textContent=language==='es'?'Enviar':'Send';document.getElementById('lang').textContent=language==='es'?'EN':'ES';sound.textContent=voiceEnabled?(language==='es'?'🔊 Voz':'🔊 Voice'):(language==='es'?'🔇 Silencio':'🔇 Muted');document.getElementById('note').textContent=language==='es'?'Leo orienta y prepara el diagnóstico. No confirma pedidos, envía correos ni procesa pagos. Las cotizaciones necesitan aprobación.':'Leo provides guidance and scoping. No orders, emails or payments are processed. Quotes require approval.';}
+function updateLanguageControls(){updateLeoToolsLanguage();updateMicLabel();document.getElementById('heading').textContent=language==='es'?'Habla con Leo':'Talk to Leo';send.textContent=language==='es'?'Enviar':'Send';document.getElementById('lang').textContent=language==='es'?'EN':'ES';sound.textContent=voiceEnabled?(language==='es'?'🔊 Voz':'🔊 Voice'):(language==='es'?'🔇 Silencio':'🔇 Muted');document.getElementById('note').textContent=language==='es'?'Leo orienta y prepara el diagnóstico. No confirma pedidos, envía correos ni procesa pagos. Las cotizaciones necesitan aprobación.':'Leo provides guidance and scoping. No orders, emails or payments are processed. Quotes require approval.';}
 function start(){stopVoice();stopLeoSpeech();history=[];pendingObjective=null;chat.replaceChildren();add(startText[language],'agent');updateLanguageControls();document.getElementById('summary').textContent='';}
 document.getElementById('lang').onclick=()=>{if(busy||qSubmit.disabled)return;stopVoice();stopLeoSpeech();language=language==='es'?'en':'es';updateLanguageControls();if(history.length===0&&chat.children.length===1)chat.firstElementChild.textContent=startText[language];};
 const leoFile=document.getElementById('leo-file'),leoFileStatus=document.getElementById('leo-file-status');
@@ -484,6 +489,7 @@ else resp=await fetch('/api?leo_sales=1',{method:'POST',headers:{'Content-Type':
 finally{clearTimeout(timeout)}
 const data=await resp.json().catch(()=>null);
 if(!resp.ok||!data?.success||typeof data.reply!=='string'||!data.reply.trim())throw Error('LEO_HTTP_'+resp.status);
+if(data.mode==='MODEL_UNAVAILABLE')throw Error('MODEL_UNAVAILABLE');
 if(data.questionKey)pipelineQuestion=data.questionKey;
 if(data.persistence==='SUPABASE_CONFIRMED')pipelinePending=null;
 if(data.persistence==='QUEUED')input.value=msg;
