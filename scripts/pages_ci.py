@@ -77,6 +77,11 @@ def target():
         'SUPABASE_URL': 'SUPABASE_URL' in env_vars,
         'SUPABASE_SERVICE_ROLE_KEY': 'SUPABASE_SERVICE_ROLE_KEY' in env_vars,
         'LEO_PIPELINE_ENABLED': 'LEO_PIPELINE_ENABLED' in env_vars,
+        'GEMINI_API_KEY': 'GEMINI_API_KEY' in env_vars,
+        'GOOGLE_GENERATIVE_AI_API_KEY': 'GOOGLE_GENERATIVE_AI_API_KEY' in env_vars,
+        'LEO_NATIVE_CHAT_ENABLED': 'LEO_NATIVE_CHAT_ENABLED' in env_vars,
+        'AZURE_SPEECH_KEY': 'AZURE_SPEECH_KEY' in env_vars,
+        'AZURE_SPEECH_REGION': 'AZURE_SPEECH_REGION' in env_vars,
     }, sort_keys=True))
     cron_url = f'https://api.cloudflare.com/client/v4/accounts/{ACCOUNT}/workers/scripts/boltech-leo-autonomy-cron/schedules'
     try:
