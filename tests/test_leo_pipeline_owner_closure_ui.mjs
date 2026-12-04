@@ -13,8 +13,8 @@ function setup(initial=record){
   if(!elements.has(id))elements.set(id,{value:'',textContent:'',checked:false,disabled:false});
   return elements.get(id);
  };
- const won={dataset:{pipeline:'close',outcome:'WON'}},lost={dataset:{pipeline:'close',outcome:'LOST'}};
- const document={getElementById:get,querySelectorAll:()=>[won,lost]};
+ const won={dataset:{pipeline:'close',outcome:'WON'}},lost={dataset:{pipeline:'close',outcome:'LOST'}},handoff={dataset:{pipeline:'handoff'}};
+ const document={getElementById:get,querySelectorAll:()=>[won,lost,handoff]};
  const context=vm.createContext({document,pipelineCurrent:null,localizedMessages:new Map(),
   crypto:{randomUUID},message:es=>es,localizedText:(el,es)=>{el.textContent=es;},
   confirm:text=>{questions.push(text);return context.confirmResult;},confirmResult:true,
@@ -22,12 +22,13 @@ function setup(initial=record){
    assert.equal(url,'/api/leo-pipeline');
    const data=JSON.parse(options.body);
    sent.push(data);
+   if(context.failOnce){context.failOnce=false;throw Error('response lost');}
    return {ok:true,json:async()=>({success:true,record:{...initial,version:8,status:'CLOSED',closure:{outcome:data.outcome,paymentVerified:false}}})};
   },
   initial});
  const run=js=>vm.runInContext(js,context);
  run(source);run('pipelineDisplay(initial)');
- return {get,sent,questions,won,lost,context,run};
+ return {get,sent,questions,won,lost,handoff,context,run};
 }
 
 test('closing controls are part of the current owner pipeline, not the legacy panel',()=>{
@@ -73,4 +74,26 @@ test('won and lost have distinct, bilingual list labels',()=>{
  const s=setup();
  assert.equal(s.run("pipelineStatus({status:'CLOSED',closure:{outcome:'WON'}},'en')"),'Closed won');
  assert.equal(s.run("pipelineStatus({status:'CLOSED',closure:{outcome:'LOST'}},'es')"),'Cerrada: perdida');
+});
+
+test('owner can safely retry the same confirmed closure after a response is lost',async()=>{
+ const s=setup();s.context.failOnce=true;
+ s.get('pipeline-close-evidence').value='Motivo comprobado';
+ await s.lost.onclick();
+ assert.match(s.get('pipeline-status').textContent,/response lost/);
+ await s.lost.onclick();
+ assert.equal(s.sent.length,2);
+ assert.equal(s.sent[0].requestId,s.sent[1].requestId);
+});
+test('internal handoff form sends only confirmed responsible and next step',async()=>{
+ const s=setup({...record,closure:{outcome:'WON'}});
+ assert.equal(s.get('pipeline-handoff-fields').hidden,false);
+ await s.handoff.onclick();assert.equal(s.sent.length,0);
+ s.get('pipeline-handoff-owner').value='Implementación';
+ s.get('pipeline-handoff-step').value='Preparar reunión técnica';
+ await s.handoff.onclick();
+ assert.equal(s.sent[0].action,'handoff');
+ assert.equal(s.sent[0].confirmed,true);
+ assert.equal(s.sent[0].responsible,'Implementación');
+ assert.equal(s.sent[0].nextStep,'Preparar reunión técnica');
 });
