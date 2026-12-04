@@ -11,11 +11,12 @@ test('native chat uses only Cloudflare-configured Gemini; preserves history, lim
  const saved=globalThis.fetch;let calls=0;
  globalThis.fetch=async(url,init)=>{
   calls++;
-  assert.match(String(url),/^https:\/\/generativelanguage\.googleapis\.com\/v1beta\/models\/gemini-2\.5-flash:generateContent$/);
+  assert.match(String(url),/^https:\/\/generativelanguage\.googleapis\.com\/v1beta\/models\/gemini-3\.5-flash-lite:generateContent$/);
   assert.equal(init.headers['x-goog-api-key'],env.GEMINI_API_KEY);
   assert.equal(init.redirect,'manual');
   const input=JSON.parse(init.body);
   assert.equal(input.contents.length,3);
+  assert.equal('temperature' in input.generationConfig,false);
   assert.equal(input.contents[1].role,'model');
   assert.equal(input.contents[2].parts[0].text,'¿Cuál es el precio?');
   assert.match(input.systemInstruction.parts[0].text,/never say you have emailed/i);
@@ -106,4 +107,10 @@ test('general and mixed intent are explicitly protected across topic changes, wi
   assert.deepEqual(body.authorizedActions,[]);
   assert.equal(body.externalMessagesSent,0);
  }
+});
+
+test('provider failures expose only a safe classification, not upstream response or keys',async()=>{
+ const result=await handleLeoNativeChat(chat({message:'Hola'}),env,{fetchFn:async()=>new Response('untrusted private details',{status:404})});
+ assert.equal(result.status,502);
+ assert.deepEqual(await result.json(),{success:false,error:'MODEL_NOT_FOUND'});
 });
