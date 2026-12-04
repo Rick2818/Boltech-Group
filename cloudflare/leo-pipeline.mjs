@@ -99,15 +99,41 @@ export function pipelineTransition(record,input,now=new Date().toISOString()){
  rec.status=rec.closure?'CLOSED':rec.proposal.status==='OWNER_APPROVED'?'PROPOSAL_APPROVED':rec.proposal.status;
  return rec;
 }
+// Project due reminders at read time. A delayed scheduler or stale SQL
+// projection must not hide a due internal task, and reads never send messages.
+export function pipelineOwnerView(record,now=Date.now()){
+ if(!record||record.closure||record.consent?.withdrawn||record.customerResponsePendingReview||record.proposal?.status!=='OWNER_APPROVED'||!Array.isArray(record.followups))return record;
+ return {...record,followups:record.followups.map(item=>{
+  const due=Date.parse(item.scheduledAt);
+  return item.status==='PREPARED'&&item.proposalRevision===record.proposal.revision&&Number.isFinite(due)&&due<=now
+   ?{...item,status:'REVIEW_DUE'}:item;
+ })};
+}
+const databaseHealthReason={
+ PIPELINE_DATABASE_AUTH_REQUIRED:'DATABASE_AUTH_REQUIRED',
+ PIPELINE_DATABASE_TIMEOUT:'DATABASE_TIMEOUT',
+ PIPELINE_DATABASE_NETWORK:'DATABASE_NETWORK_UNAVAILABLE',
+ PIPELINE_DATABASE_SCHEMA:'DATABASE_SCHEMA_UNAVAILABLE'
+};
 export function createPipelineStore(env,fetchFn=fetch){
  const ready=pipelineReadiness(env);
  if(!ready.ready)pipelineFail('PIPELINE_NOT_CONFIGURED');
  async function call(path,body){
   let response;
+  const key=pipelineServiceKey(env);
+  const headers={apikey:key,'Content-Type':'application/json'};
+  // Supabase secret-format keys belong in apikey, not in a JWT Bearer header.
+  if(!key.startsWith('sb_secret_'))headers.Authorization='Bearer '+key;
   try{response=await fetchFn(pipelineBase(env)+'/rest/v1/'+path,{method:body?'POST':'GET',redirect:'error',signal:AbortSignal.timeout(10000),
-   headers:{apikey:pipelineServiceKey(env),Authorization:'Bearer '+pipelineServiceKey(env),'Content-Type':'application/json'},
-   ...(body?{body:JSON.stringify(body)}:{})});}catch{pipelineFail('PIPELINE_DATABASE_UNAVAILABLE');}
-  if(!response.ok){const data=await response.json().catch(()=>({}));if(data.message==='STALE_VERSION')pipelineFail('STALE_VERSION',409);if([401,403].includes(response.status))pipelineFail('PIPELINE_DATABASE_AUTH_REQUIRED');pipelineFail('PIPELINE_DATABASE_UNAVAILABLE');}
+   headers,...(body?{body:JSON.stringify(body)}:{})});}
+  catch(error){pipelineFail(error?.name==='TimeoutError'||error?.name==='AbortError'?'PIPELINE_DATABASE_TIMEOUT':'PIPELINE_DATABASE_NETWORK');}
+  if(!response.ok){
+   const data=await response.json().catch(()=>({}));
+   if(data?.message==='STALE_VERSION')pipelineFail('STALE_VERSION',409);
+   if([401,403].includes(response.status))pipelineFail('PIPELINE_DATABASE_AUTH_REQUIRED');
+   if(['PGRST103','PGRST106','PGRST204','PGRST205','42P01','42703'].includes(data?.code))pipelineFail('PIPELINE_DATABASE_SCHEMA');
+   pipelineFail('PIPELINE_DATABASE_UNAVAILABLE');
+  }
   try{return await response.json();}catch{pipelineFail('PIPELINE_DATABASE_UNAVAILABLE');}
  }
  return {
@@ -115,14 +141,14 @@ export function createPipelineStore(env,fetchFn=fetch){
   async list(){return (await call('crm_leads?select=leo_record&source=eq.LEO_INBOUND_V1&order=updated_at.desc&limit=50')).map(r=>r.leo_record);},
   save(record,expectedVersion,eventKey){return call('rpc/save_leo_inquiry',{p_record:record,p_expected_version:expectedVersion,p_event_key:eventKey});},
   tick(){return call('rpc/tick_leo_followups',{});},
-  async probe(){await call('crm_leads?select=id&source=eq.LEO_INBOUND_V1&limit=0');return true;}
+  async probe(){await call('crm_leads?select=id&source=eq.LEO_INBOUND_V1&id=eq.00000000-0000-0000-0000-000000000000&limit=1');return true;}
  };
 }
-export async function pipelineHealth(env){
+export async function pipelineHealth(env,{fetchFn=fetch}={}){
  const state=pipelineReadiness(env);
  if(!state.ready)return pipelineJSON({...state,databaseConnected:false},503);
- try{await createPipelineStore(env).probe();return pipelineJSON({...state,databaseConnected:true});}
- catch(error){return pipelineJSON({...state,databaseConnected:false,reason:error.message==='PIPELINE_DATABASE_AUTH_REQUIRED'?'DATABASE_AUTH_REQUIRED':'DATABASE_UNAVAILABLE'},503);}
+ try{await createPipelineStore(env,fetchFn).probe();return pipelineJSON({...state,databaseConnected:true});}
+ catch(error){return pipelineJSON({...state,databaseConnected:false,reason:databaseHealthReason[error.message]||'DATABASE_UNAVAILABLE'},503);}
 }
 async function pipelineInput(request,max=16000){
  if(Number(request.headers.get('Content-Length'))>max)pipelineFail('REQUEST_TOO_LARGE',413);
@@ -148,13 +174,13 @@ export async function handlePipelineOwner(request,env,{ownerRequest,authorize,un
   const url=new URL(request.url);
   if(request.method==='GET'){
    if(url.searchParams.get('view')==='sales-summary')return pipelineJSON({success:true,summary:leoOwnerSalesSummary(await store.list())});
-   if(url.searchParams.has('id')){const record=await store.read(url.searchParams.get('id'));return pipelineJSON({success:!!record,record},record?200:404);}
+   if(url.searchParams.has('id')){const record=await store.read(url.searchParams.get('id'));return pipelineJSON({success:!!record,record:pipelineOwnerView(record)},record?200:404);}
    const outbox=[];
    if(unseal){const listing=await env.COMMERCE.list({prefix:'leo:pipeline:outbox:',limit:20});
     for(const {name}of listing.keys){const raw=await env.COMMERCE.get(name);if(!raw)continue;
      const intent=await unseal(raw,env,'pipeline-intent:'+name);
      outbox.push({reference:intent.id,attempts:intent.attempts,status:intent.attempts>=5?'REVIEW_REQUIRED':'RETRY_PENDING',error:intent.error||null,pendingAnswer:intent.message,answerTo:intent.answerTo,nextAction:intent.attempts>=5?'Revisar el expediente y conservar la respuesta pendiente antes de reintentar.':'Reintento por el ejecutor programado.'});}}
-   return pipelineJSON({success:true,records:await store.list(),outbox,readiness:pipelineReadiness(env)});
+   return pipelineJSON({success:true,records:(await store.list()).map(record=>pipelineOwnerView(record)),outbox,readiness:pipelineReadiness(env)});
   }
   const data=await pipelineInput(request);if(!pipelineId(data.id)||!pipelineId(data.requestId))pipelineFail('INVALID_ID',400);
   const record=await store.read(data.id);if(!record)pipelineFail('NOT_FOUND',404);

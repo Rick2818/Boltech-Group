@@ -1,6 +1,6 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
-import {preparePipelineRecord,pipelineTransition,applyPipelineIntent,handlePipelineChat,handlePipelineOwner,handlePipelineTick,handlePipelineIntake,createPipelineStore,pipelineReadiness,pipelineQuestions} from '../cloudflare/leo-pipeline.mjs';
+import {preparePipelineRecord,pipelineTransition,applyPipelineIntent,handlePipelineChat,handlePipelineOwner,handlePipelineTick,handlePipelineIntake,createPipelineStore,pipelineReadiness,pipelineQuestions,pipelineHealth} from '../cloudflare/leo-pipeline.mjs';
 import cron from '../cloudflare/leo-autonomy-cron.mjs';
 const id=()=>crypto.randomUUID();
 function fixture(){
@@ -119,4 +119,33 @@ test('sales summary requires authenticated owner and is read-only',async()=>{
  assert.equal(allow.status,200);const body=await allow.json();
  assert.equal(body.summary.sampleCount,1);assert.equal(body.summary.unpriced,1);assert.equal(body.summary.actualRevenueVerified,false);
  assert.equal(f.records.size,1);assert.equal(f.events.size,0);
+});
+
+test('owner list and detail show due local reminders without depending on the scheduler or writing to DB',async()=>{
+ const f=fixture(),rec=complete();
+ const past=new Date(Date.now()-2*86400000).toISOString();
+ const proposed=pipelineTransition(rec,{action:'proposal',scope:'Flujo',exclusions:'Sin pagos',amountCents:60000},past);
+ const approved=pipelineTransition(proposed,{action:'approve',confirmed:true,proposalRevision:proposed.proposal.revision},past);
+ f.records.set(rec.id,approved);
+ const get=path=>handlePipelineOwner(new Request('https://boltech-group.pages.dev/api/leo-pipeline'+path),f.env,{...f,ownerRequest:async()=>({}),authorize:()=>true});
+ assert.equal((await (await get('')).json()).records[0].followups[0].status,'REVIEW_DUE');
+ assert.equal((await (await get('?id='+rec.id)).json()).record.followups[0].status,'REVIEW_DUE');
+ assert.equal(f.records.get(rec.id).followups[0].status,'PREPARED');
+ approved.customerResponsePendingReview=true;
+ assert.equal((await (await get('')).json()).records[0].followups[0].status,'PREPARED');
+});
+test('health probe uses bounded empty lookup, supported key headers and sanitized failure categories',async()=>{
+ const f=fixture(),key='sb_secret_isolated_placeholder_only';
+ let called=false;
+ const ok=await pipelineHealth({...f.env,SUPABASE_SERVICE_ROLE_KEY:key},{fetchFn:async(url,options)=>{
+  called=true;
+  assert.equal(options.headers.apikey,key);
+  assert.equal(options.headers.Authorization,undefined);
+  assert.match(url,/id=eq[.]00000000-0000-0000-0000-000000000000/);
+  return Response.json([]);
+ }});
+ assert.equal(ok.status,200);assert.equal(called,true);
+ const notReady=await pipelineHealth(f.env,{fetchFn:async()=>Response.json({code:'PGRST205',message:'internal detail'},{status:404})});
+ assert.equal(notReady.status,503);
+ const result=await notReady.json();assert.equal(result.reason,'DATABASE_SCHEMA_UNAVAILABLE');assert.doesNotMatch(JSON.stringify(result),/internal detail/);
 });
