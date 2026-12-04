@@ -31,6 +31,14 @@
 <button type="button" data-pipeline="request_changes"><span data-leo-es="Solicitar cambios" data-leo-en="Request changes">Solicitar cambios</span></button>
 <button type="button" data-pipeline="reject"><span data-leo-es="Rechazar y cerrar" data-leo-en="Reject and close">Rechazar y cerrar</span></button>
 <button type="button" data-pipeline="followup"><span data-leo-es="Preparar seguimiento interno" data-leo-en="Prepare internal follow-up">Preparar seguimiento interno</span></button>
+<fieldset id="pipeline-close-fields" disabled><legend data-leo-es="Cierre comercial" data-leo-en="Deal closure">Cierre comercial</legend>
+<p id="pipeline-close-help" data-leo-es="Para marcar ganada, debe haber una propuesta aprobada y aceptación real del cliente. Para marcar perdida, registrá el motivo." data-leo-en="To mark won, an approved proposal and actual customer acceptance are required. To mark lost, record the reason.">Para marcar ganada, debe haber una propuesta aprobada y aceptación real del cliente. Para marcar perdida, registrá el motivo.</p>
+<label><span data-leo-es="Referencia de aceptación o motivo de pérdida (sin datos sensibles)" data-leo-en="Acceptance evidence or loss reason (no sensitive data)">Referencia de aceptación o motivo de pérdida (sin datos sensibles)</span> <textarea id="pipeline-close-evidence" maxlength="500"></textarea></label>
+<label><input type="checkbox" id="pipeline-close-accepted"> <span data-leo-es="El cliente aceptó la propuesta aprobada." data-leo-en="The customer accepted the approved proposal.">El cliente aceptó la propuesta aprobada.</span></label>
+<button type="button" data-pipeline="close" data-outcome="WON" id="pipeline-close-won" disabled><span data-leo-es="Marcar ganada" data-leo-en="Mark won">Marcar ganada</span></button>
+<button type="button" data-pipeline="close" data-outcome="LOST"><span data-leo-es="Marcar perdida" data-leo-en="Mark lost">Marcar perdida</span></button>
+</fieldset>
+<p id="pipeline-handoff-status" role="status" aria-live="polite"></p>
 <p><span data-leo-es="No se envían mensajes. La aprobación interna no autoriza contacto ni acredita pago." data-leo-en="No messages are sent. Internal approval does not authorize contact or confirm payment.">No se envían mensajes. La aprobación interna no autoriza contacto ni acredita pago.</span></p></section></details><div id="summary"></div><small id="note">Piloto conversacional: el resumen permanece en esta sesión. No envía correos, no toma pedidos ni cobra. Para continuar, solicita cotización al equipo de Boltech.</small></main>
 <script type="module">
 let language='es',history=[],busy=false;
@@ -334,8 +342,30 @@ async function pipelineRequest(data,id){
  const response=await ownerFetch('/api/leo-pipeline'+(id?'?id='+encodeURIComponent(id):''),data?{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(data)}:{});
  const result=await response.json();if(!response.ok||!result.success)throw Error(result.error||'PIPELINE_UNAVAILABLE');return result;
 }
+function pipelineStatus(rec,lang){
+ if(rec.closure?.outcome==='WON')return lang==='es'?'Cerrada: ganada':'Closed won';
+ if(rec.closure?.outcome==='LOST')return lang==='es'?'Cerrada: perdida':'Closed lost';
+ return rec.status;
+}
+function pipelineCloseInputs(){
+ pipelineElement('pipeline-close-evidence').value='';
+ pipelineElement('pipeline-close-accepted').checked=false;
+}
 function pipelineDisplay(rec){
+ const changed=rec.id!==pipelineCurrent?.id||rec.version!==pipelineCurrent?.version;
  pipelineCurrent=rec;
+ if(changed)pipelineCloseInputs();
+ const closed=!!(rec.closure||rec.consent?.withdrawn);
+ pipelineElement('pipeline-close-fields').disabled=closed;
+ pipelineElement('pipeline-close-won').disabled=closed||rec.proposal?.status!=='OWNER_APPROVED';
+ const handoff=pipelineElement('pipeline-handoff-status');
+ if(rec.closure?.outcome==='WON')localizedText(handoff,
+  'Cerrada: ganada. El traspaso a entrega se gestiona aparte; este cierre no lo inició ni verificó un pago.',
+  'Closed won. Manage delivery handoff separately; this closure neither started it nor verified payment.');
+ else if(rec.closure?.outcome==='LOST')localizedText(handoff,
+  'Cerrada: perdida. No hay traspaso a entrega en este flujo.',
+  'Closed lost. This workflow does not initiate a delivery handoff.');
+ else{handoff.textContent='';localizedMessages.delete(handoff);}
  pipelineElement('pipeline-record').textContent=JSON.stringify({id:rec.id,status:rec.status,version:rec.version,company:rec.company,contact:rec.contact,qualification:rec.qualification,proposal:rec.proposal,followups:rec.followups,customerReplies:rec.customerReplies,closure:rec.closure},null,2);
  pipelineElement('pipeline-scope').value=rec.proposal?.scope||'';
  pipelineElement('pipeline-exclusions').value=rec.proposal?.exclusions||'';
@@ -354,7 +384,7 @@ pipelineElement('pipeline-sales-summary').onclick=async()=>{
 pipelineElement('pipeline-list').onclick=async()=>{
  try{
   const result=await pipelineRequest();const container=pipelineElement('pipeline-items');container.replaceChildren();
-  for(const rec of result.records){const button=document.createElement('button');button.type='button';localizedText(button,(rec.company||'Empresa pendiente')+' · '+rec.status+' · '+rec.id,(rec.company||'Company pending')+' · '+rec.status+' · '+rec.id);button.onclick=async()=>{try{pipelineDisplay((await pipelineRequest(null,rec.id)).record);}catch(error){pipelineElement('pipeline-status').textContent=error.message;}};container.append(button);}
+  for(const rec of result.records){const button=document.createElement('button');button.type='button';localizedText(button,(rec.company||'Empresa pendiente')+' · '+pipelineStatus(rec,'es')+' · '+rec.id,(rec.company||'Company pending')+' · '+pipelineStatus(rec,'en')+' · '+rec.id);button.onclick=async()=>{try{pipelineDisplay((await pipelineRequest(null,rec.id)).record);}catch(error){pipelineElement('pipeline-status').textContent=error.message;}};container.append(button);}
   localizedText(pipelineElement('pipeline-status'),JSON.stringify(result.outbox||[])+' · '+result.records.length+' expedientes (hasta 50 más recientes). Avisos y seguimientos pendientes se muestran al abrir cada expediente.',JSON.stringify(result.outbox||[])+' · '+result.records.length+' records (up to the latest 50). Pending notices and follow-ups appear when opening each record.');
  }catch(error){pipelineElement('pipeline-status').textContent=error.message;}
 };
@@ -370,6 +400,20 @@ for(const button of document.querySelectorAll('[data-pipeline]'))button.onclick=
   if(action==='approve'){
    if(!confirm(message('Aprobar esta versión e importe para uso interno. No se enviará al cliente. ¿Continuar?','Approve this version and amount for internal use. It will not be sent to the customer. Continue?')))return;
    data.confirmed=true;data.proposalRevision=pipelineCurrent.proposal.revision;
+  }
+  if(action==='reject'&&!confirm(message('¿Rechazar y cerrar como perdida? No se enviará ningún mensaje.','Reject and close as lost? No message will be sent.')))return;
+  if(action==='close'){
+   if(pipelineCurrent.closure||pipelineCurrent.consent?.withdrawn)throw Error(message('Este expediente ya no admite cambios.','This record no longer accepts changes.'));
+   const outcome=button.dataset.outcome;
+   const evidence=pipelineElement('pipeline-close-evidence').value.trim();
+   if(!['WON','LOST'].includes(outcome)||!evidence||evidence.length>500)throw Error(message('Ingresá la referencia de aceptación o el motivo de pérdida.','Enter the acceptance evidence or loss reason.'));
+   if(outcome==='WON'&&(pipelineCurrent.proposal?.status!=='OWNER_APPROVED'||!pipelineElement('pipeline-close-accepted').checked))
+    throw Error(message('Verificá la propuesta aprobada y confirmá la aceptación del cliente.','Verify the approved proposal and confirm customer acceptance.'));
+   const question=outcome==='WON'
+    ?message('¿Registrar este expediente como ganado? No se iniciará la entrega ni se confirmará un pago.','Record this deal as won? No delivery will start and no payment will be verified.')
+    :message('¿Registrar este expediente como perdido? Los seguimientos internos de la oportunidad se detendrán.','Record this deal as lost? Internal follow-ups for this deal will stop.');
+   if(!confirm(question))return;
+   Object.assign(data,{outcome,evidence,confirmed:true,customerAccepted:outcome==='WON'});
   }
   if(action==='followup')data.channel='INTERNAL';
   pipelineDisplay((await pipelineRequest(data)).record);localizedText(pipelineElement('pipeline-status'),'Guardado y confirmado en Supabase. Ningún mensaje enviado.','Saved and confirmed in Supabase. No message sent.');
