@@ -39,6 +39,11 @@
 <button type="button" data-pipeline="close" data-outcome="LOST"><span data-leo-es="Marcar perdida" data-leo-en="Mark lost">Marcar perdida</span></button>
 </fieldset>
 <p id="pipeline-handoff-status" role="status" aria-live="polite"></p>
+<fieldset id="pipeline-handoff-fields" hidden><legend data-leo-es="Traspaso interno" data-leo-en="Internal handoff">Traspaso interno</legend>
+<label><span data-leo-es="Responsable de entrega" data-leo-en="Delivery owner">Responsable de entrega</span> <input id="pipeline-handoff-owner" maxlength="120"></label>
+<label><span data-leo-es="Siguiente paso de entrega" data-leo-en="Next delivery step">Siguiente paso de entrega</span> <textarea id="pipeline-handoff-step" maxlength="500"></textarea></label>
+<button type="button" data-pipeline="handoff"><span data-leo-es="Registrar plan interno de entrega" data-leo-en="Record internal delivery plan">Registrar plan interno de entrega</span></button>
+</fieldset>
 <p><span data-leo-es="No se envían mensajes. La aprobación interna no autoriza contacto ni acredita pago." data-leo-en="No messages are sent. Internal approval does not authorize contact or confirm payment.">No se envían mensajes. La aprobación interna no autoriza contacto ni acredita pago.</span></p></section></details><div id="summary"></div><small id="note">Piloto conversacional: el resumen permanece en esta sesión. No envía correos, no toma pedidos ni cobra. Para continuar, solicita cotización al equipo de Boltech.</small></main>
 <script type="module">
 let language='es',history=[],busy=false;
@@ -338,9 +343,10 @@ document.getElementById('lead-intake-form').onsubmit=async event=>{
 
 // Inbound proposals share the existing owner session; no credential is stored in this UI.
 const pipelineElement=id=>document.getElementById(id);
+const pipelineOwnerRetries=new Map();
 async function pipelineRequest(data,id){
  const response=await ownerFetch('/api/leo-pipeline'+(id?'?id='+encodeURIComponent(id):''),data?{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(data)}:{});
- const result=await response.json();if(!response.ok||!result.success)throw Error(result.error||'PIPELINE_UNAVAILABLE');return result;
+ const result=await response.json();if(!response.ok||!result.success)throw Object.assign(Error(result.error||'PIPELINE_UNAVAILABLE'),{httpStatus:response.status});return result;
 }
 function pipelineStatus(rec,lang){
  if(rec.closure?.outcome==='WON')return lang==='es'?'Cerrada: ganada':'Closed won';
@@ -354,19 +360,27 @@ function pipelineCloseInputs(){
 function pipelineDisplay(rec){
  const changed=rec.id!==pipelineCurrent?.id||rec.version!==pipelineCurrent?.version;
  pipelineCurrent=rec;
- if(changed)pipelineCloseInputs();
+ if(changed){
+  pipelineCloseInputs();
+  pipelineElement('pipeline-handoff-owner').value='';
+  pipelineElement('pipeline-handoff-step').value='';
+ }
  const closed=!!(rec.closure||rec.consent?.withdrawn);
  pipelineElement('pipeline-close-fields').disabled=closed;
  pipelineElement('pipeline-close-won').disabled=closed||rec.proposal?.status!=='OWNER_APPROVED';
  const handoff=pipelineElement('pipeline-handoff-status');
- if(rec.closure?.outcome==='WON')localizedText(handoff,
+ pipelineElement('pipeline-handoff-fields').hidden=rec.closure?.outcome!=='WON'||!!rec.deliveryHandoff||!!rec.consent?.withdrawn;
+ if(rec.deliveryHandoff)localizedText(handoff,
+  'Plan interno de entrega registrado. No se inició la entrega ni se verificó un pago.',
+  'Internal delivery plan recorded. Delivery has not started and payment was not verified.');
+ else if(rec.closure?.outcome==='WON')localizedText(handoff,
   'Cerrada: ganada. El traspaso a entrega se gestiona aparte; este cierre no lo inició ni verificó un pago.',
   'Closed won. Manage delivery handoff separately; this closure neither started it nor verified payment.');
  else if(rec.closure?.outcome==='LOST')localizedText(handoff,
   'Cerrada: perdida. No hay traspaso a entrega en este flujo.',
   'Closed lost. This workflow does not initiate a delivery handoff.');
  else{handoff.textContent='';localizedMessages.delete(handoff);}
- pipelineElement('pipeline-record').textContent=JSON.stringify({id:rec.id,status:rec.status,version:rec.version,company:rec.company,contact:rec.contact,qualification:rec.qualification,proposal:rec.proposal,followups:rec.followups,customerReplies:rec.customerReplies,closure:rec.closure},null,2);
+ pipelineElement('pipeline-record').textContent=JSON.stringify({id:rec.id,status:rec.status,version:rec.version,company:rec.company,contact:rec.contact,qualification:rec.qualification,proposal:rec.proposal,followups:rec.followups,customerReplies:rec.customerReplies,closure:rec.closure,deliveryHandoff:rec.deliveryHandoff},null,2);
  pipelineElement('pipeline-scope').value=rec.proposal?.scope||'';
  pipelineElement('pipeline-exclusions').value=rec.proposal?.exclusions||'';
  pipelineElement('pipeline-price').value=rec.proposal?.amountCents==null?'':(rec.proposal.amountCents/100).toFixed(2);
@@ -384,7 +398,15 @@ pipelineElement('pipeline-sales-summary').onclick=async()=>{
 pipelineElement('pipeline-list').onclick=async()=>{
  try{
   const result=await pipelineRequest();const container=pipelineElement('pipeline-items');container.replaceChildren();
-  for(const rec of result.records){const button=document.createElement('button');button.type='button';localizedText(button,(rec.company||'Empresa pendiente')+' · '+pipelineStatus(rec,'es')+' · '+rec.id,(rec.company||'Company pending')+' · '+pipelineStatus(rec,'en')+' · '+rec.id);button.onclick=async()=>{try{pipelineDisplay((await pipelineRequest(null,rec.id)).record);}catch(error){pipelineElement('pipeline-status').textContent=error.message;}};container.append(button);}
+  for(const rec of result.records){
+   const button=document.createElement('button');button.type='button';
+   const count=rec.duplicateCandidates?.length||0;
+   localizedText(button,(rec.company||'Empresa pendiente')+' · '+pipelineStatus(rec,'es')+' · '+rec.id+(count?' · Posible duplicado':''),(rec.company||'Company pending')+' · '+pipelineStatus(rec,'en')+' · '+rec.id+(count?' · Possible duplicate':''));
+   button.onclick=async()=>{try{
+    pipelineDisplay((await pipelineRequest(null,rec.id)).record);
+    if(count)localizedText(pipelineElement('pipeline-status'),'Revisá posibles duplicados de la lista actual antes de continuar. No se fusionaron expedientes: '+rec.duplicateCandidates.join(', '),'Review possible duplicates from the current list before continuing. No records were merged: '+rec.duplicateCandidates.join(', '));
+   }catch(error){pipelineElement('pipeline-status').textContent=error.message;}};container.append(button);
+  }
   localizedText(pipelineElement('pipeline-status'),JSON.stringify(result.outbox||[])+' · '+result.records.length+' expedientes (hasta 50 más recientes). Avisos y seguimientos pendientes se muestran al abrir cada expediente.',JSON.stringify(result.outbox||[])+' · '+result.records.length+' records (up to the latest 50). Pending notices and follow-ups appear when opening each record.');
  }catch(error){pipelineElement('pipeline-status').textContent=error.message;}
 };
@@ -392,7 +414,7 @@ for(const button of document.querySelectorAll('[data-pipeline]'))button.onclick=
  try{
   if(!pipelineCurrent)throw Error(message('Seleccioná un expediente primero.','Select a record first.'));
   const action=button.dataset.pipeline,price=pipelineElement('pipeline-price').value.trim();
-  const data={action,id:pipelineCurrent.id,expectedVersion:pipelineCurrent.version,requestId:crypto.randomUUID(),note:pipelineElement('pipeline-note').value};
+  const data={action,id:pipelineCurrent.id,expectedVersion:pipelineCurrent.version,note:pipelineElement('pipeline-note').value};
   if(action==='proposal'){
    if(price&&!/^\d+(?:\.\d{1,2})?$/.test(price))throw Error(message('Precio inválido.','Invalid price.'));
    Object.assign(data,{scope:pipelineElement('pipeline-scope').value,exclusions:pipelineElement('pipeline-exclusions').value,amountCents:price?Math.round(Number(price)*100):null});
@@ -415,8 +437,28 @@ for(const button of document.querySelectorAll('[data-pipeline]'))button.onclick=
    if(!confirm(question))return;
    Object.assign(data,{outcome,evidence,confirmed:true,customerAccepted:outcome==='WON'});
   }
+  if(action==='handoff'){
+   const responsible=pipelineElement('pipeline-handoff-owner').value.trim(),nextStep=pipelineElement('pipeline-handoff-step').value.trim();
+   if(!responsible||!nextStep)throw Error(message('Indicá responsable y siguiente paso.','Enter a delivery owner and next step.'));
+   if(!confirm(message('¿Guardar el plan interno de entrega sin iniciar acciones externas?','Save the internal delivery plan without starting external actions?')))return;
+   Object.assign(data,{responsible,nextStep,confirmed:true});
+  }
   if(action==='followup')data.channel='INTERNAL';
-  pipelineDisplay((await pipelineRequest(data)).record);localizedText(pipelineElement('pipeline-status'),'Guardado y confirmado en Supabase. Ningún mensaje enviado.','Saved and confirmed in Supabase. No message sent.');
+  const signature=JSON.stringify(data);
+  if(!pipelineOwnerRetries.has(signature)){
+   if(pipelineOwnerRetries.size>=20)pipelineOwnerRetries.delete(pipelineOwnerRetries.keys().next().value);
+   pipelineOwnerRetries.set(signature,crypto.randomUUID());
+  }
+  data.requestId=pipelineOwnerRetries.get(signature);
+  try{
+   const result=await pipelineRequest(data);
+   pipelineOwnerRetries.delete(signature);
+   pipelineDisplay(result.record);
+   localizedText(pipelineElement('pipeline-status'),'Guardado y confirmado en Supabase. Ningún mensaje enviado.','Saved and confirmed in Supabase. No message sent.');
+  }catch(error){
+   if([400,401,403,404,409].includes(error.httpStatus))pipelineOwnerRetries.delete(signature);
+   throw error;
+  }
  }catch(error){pipelineElement('pipeline-status').textContent=error.message;}
 };
 (async()=>{

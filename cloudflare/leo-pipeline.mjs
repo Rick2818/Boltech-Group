@@ -56,7 +56,16 @@ export function preparePipelineRecord(record){
  return rec;
 }
 export function pipelineTransition(record,input,now=new Date().toISOString()){
- let rec=structuredClone(record);
+ const rec=structuredClone(record);
+ if(input.action==='handoff'){
+  const responsible=pipelineText(input.responsible,120),nextStep=pipelineText(input.nextStep,500);
+  if(rec.consent?.withdrawn||rec.closure?.outcome!=='WON'||rec.proposal?.status!=='OWNER_APPROVED'||input.confirmed!==true||!responsible||!nextStep)
+   pipelineFail('HANDOFF_REVIEW_REQUIRED',409);
+  if(rec.deliveryHandoff)pipelineFail('HANDOFF_ALREADY_RECORDED',409);
+  rec.deliveryHandoff={status:'INTERNAL_PLAN_RECORDED',responsible,nextStep,recordedAt:now,proposalRevision:rec.proposal.revision,deliveryStarted:false,externalMessagesSent:0};
+  rec.version++;rec.updatedAt=now;
+  return rec;
+ }
  if(rec.closure||rec.consent?.withdrawn)pipelineFail('INQUIRY_STOPPED',409);
  const note=pipelineText(input.note,1200);
  if(input.action==='proposal'){
@@ -102,12 +111,28 @@ export function pipelineTransition(record,input,now=new Date().toISOString()){
 // Project due reminders at read time. A delayed scheduler or stale SQL
 // projection must not hide a due internal task, and reads never send messages.
 export function pipelineOwnerView(record,now=Date.now()){
- if(!record||record.closure||record.consent?.withdrawn||record.customerResponsePendingReview||record.proposal?.status!=='OWNER_APPROVED'||!Array.isArray(record.followups))return record;
- return {...record,followups:record.followups.map(item=>{
+ if(!record)return record;
+ const view={...record};delete view.ownerRequest;
+ if(view.closure||view.consent?.withdrawn||view.customerResponsePendingReview||view.proposal?.status!=='OWNER_APPROVED'||!Array.isArray(view.followups))return view;
+ return {...view,followups:view.followups.map(item=>{
   const due=Date.parse(item.scheduledAt);
   return item.status==='PREPARED'&&item.proposalRevision===record.proposal.revision&&Number.isFinite(due)&&due<=now
    ?{...item,status:'REVIEW_DUE'}:item;
  })};
+}
+function ownerVisiblePipelineList(records){
+ const key=rec=>{
+  const email=typeof rec?.email==='string'?rec.email.trim().toLowerCase():'';
+  const need=typeof rec?.need==='string'?rec.need.normalize('NFKC').trim().toLowerCase().replace(/\s+/g,' '):'';
+  return !rec?.closure&&!rec?.consent?.withdrawn&&email.includes('@')&&need.length>=12?email+'\0'+need:null;
+ };
+ const groups=new Map();
+ for(const rec of records){
+  const match=key(rec);if(!match)continue;
+  if(!groups.has(match))groups.set(match,[]);
+  groups.get(match).push(rec.id);
+ }
+ return records.filter(Boolean).map(rec=>({...pipelineOwnerView(rec),duplicateCandidates:(groups.get(key(rec))||[]).filter(id=>id!==rec.id)}));
 }
 const databaseHealthReason={
  PIPELINE_DATABASE_AUTH_REQUIRED:'DATABASE_AUTH_REQUIRED',
@@ -140,6 +165,11 @@ export function createPipelineStore(env,fetchFn=fetch){
   async read(id){if(!pipelineId(id))pipelineFail('INVALID_ID',400);const rows=await call('crm_leads?select=leo_record&id=eq.'+id+'&source=eq.LEO_INBOUND_V1');return rows[0]?.leo_record||null;},
   async list(){return (await call('crm_leads?select=leo_record&source=eq.LEO_INBOUND_V1&order=updated_at.desc&limit=50')).map(r=>r.leo_record);},
   save(record,expectedVersion,eventKey){return call('rpc/save_leo_inquiry',{p_record:record,p_expected_version:expectedVersion,p_event_key:eventKey});},
+  async ownerEvent(id,eventKey){
+   if(!pipelineId(id))pipelineFail('INVALID_ID',400);
+   const rows=await call('crm_events?select=payload&entity_type=eq.crm_leads&entity_id=eq.'+id+'&idempotency_key=eq.'+encodeURIComponent(eventKey)+'&limit=1');
+   return rows[0]?.payload?.record||null;
+  },
   tick(){return call('rpc/tick_leo_followups',{});},
   async probe(){await call('crm_leads?select=id&source=eq.LEO_INBOUND_V1&id=eq.00000000-0000-0000-0000-000000000000&limit=1');return true;}
  };
@@ -165,6 +195,11 @@ async function pipelineCookie(request,env,unseal){
  return value;
 }
 const pipelineError=error=>pipelineJSON({success:false,error:error.status?error.message:'PIPELINE_UNAVAILABLE'},error.status||503);
+async function ownerRequestDigest(input){
+ const bytes=new TextEncoder().encode(JSON.stringify(Object.entries(input).sort(([a],[b])=>a.localeCompare(b,'en'))));
+ const digest=await crypto.subtle.digest('SHA-256',bytes);
+ return Array.from(new Uint8Array(digest),n=>n.toString(16).padStart(2,'0')).join('');
+}
 export async function handlePipelineOwner(request,env,{ownerRequest,authorize,unseal,store=createPipelineStore(env)}={}){
  if(!['GET','POST'].includes(request.method))return pipelineJSON({success:false,error:'METHOD_NOT_ALLOWED'},405);
  if(request.method==='POST'&&request.headers.get('Origin')!==new URL(request.url).origin)return pipelineJSON({success:false,error:'ORIGIN_NOT_ALLOWED'},403);
@@ -180,13 +215,28 @@ export async function handlePipelineOwner(request,env,{ownerRequest,authorize,un
     for(const {name}of listing.keys){const raw=await env.COMMERCE.get(name);if(!raw)continue;
      const intent=await unseal(raw,env,'pipeline-intent:'+name);
      outbox.push({reference:intent.id,attempts:intent.attempts,status:intent.attempts>=5?'REVIEW_REQUIRED':'RETRY_PENDING',error:intent.error||null,pendingAnswer:intent.message,answerTo:intent.answerTo,nextAction:intent.attempts>=5?'Revisar el expediente y conservar la respuesta pendiente antes de reintentar.':'Reintento por el ejecutor programado.'});}}
-   return pipelineJSON({success:true,records:(await store.list()).map(record=>pipelineOwnerView(record)),outbox,readiness:pipelineReadiness(env)});
+   return pipelineJSON({success:true,records:ownerVisiblePipelineList(await store.list()),outbox,readiness:pipelineReadiness(env)});
   }
   const data=await pipelineInput(request);if(!pipelineId(data.id)||!pipelineId(data.requestId))pipelineFail('INVALID_ID',400);
   const record=await store.read(data.id);if(!record)pipelineFail('NOT_FOUND',404);
-  if(record.version!==data.expectedVersion)pipelineFail('STALE_VERSION',409);
+  const eventKey='owner:'+data.id+':'+data.requestId;
+  const requestDigest=await ownerRequestDigest(data);
+  const matches=saved=>saved?.ownerRequest?.id===data.requestId&&saved.ownerRequest.digest===requestDigest;
+  async function replay(conflict='STALE_VERSION'){
+   const committed=await store.ownerEvent(data.id,eventKey);
+   if(!committed)pipelineFail(conflict,409);
+   if(!matches(committed))pipelineFail('IDEMPOTENCY_MISMATCH',409);
+   // Return the latest aggregate, not a stale snapshot that could reopen a closed UI.
+   const latest=await store.read(data.id);
+   if(!latest)pipelineFail('NOT_FOUND',404);
+   return pipelineJSON({success:true,record:pipelineOwnerView(latest),replayed:true});
+  }
+  if(record.version!==data.expectedVersion)return await replay();
   const next=pipelineTransition(record,data);
-  return pipelineJSON({success:true,record:await store.save(next,record.version,'owner:'+data.id+':'+data.requestId)});
+  next.ownerRequest={id:data.requestId,digest:requestDigest};
+  const saved=await store.save(next,record.version,eventKey);
+  if(!matches(saved))return await replay('STALE_VERSION');
+  return pipelineJSON({success:true,record:pipelineOwnerView(saved)});
  }catch(error){return pipelineError(error);}
 }
 export async function handlePipelineChat(request,env,{seal,unseal,store,fetchFn=fetch}={}){

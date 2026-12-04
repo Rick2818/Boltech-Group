@@ -4,13 +4,14 @@ import {preparePipelineRecord,pipelineTransition,applyPipelineIntent,handlePipel
 import cron from '../cloudflare/leo-autonomy-cron.mjs';
 const id=()=>crypto.randomUUID();
 function fixture(){
- const records=new Map(),events=new Set(),kv=new Map();
+ const records=new Map(),events=new Set(),eventRecords=new Map(),kv=new Map();
  const env={LEO_PIPELINE_ENABLED:'true',SUPABASE_URL:'https://uxwfqhromoicrwzyylbn.supabase.co',SUPABASE_SERVICE_ROLE_KEY:'isolated-test-key-not-a-real-secret',LEO_PLATFORM_TOKEN:'isolated-test-owner-key-not-real',
   COMMERCE:{get:async k=>kv.get(k)||null,put:async(k,v)=>kv.set(k,v),delete:async k=>kv.delete(k),list:async()=>({keys:[...kv.keys()].map(name=>({name}))})}};
  const store={read:async k=>structuredClone(records.get(k)||null),list:async()=>[...records.values()].map(record=>structuredClone(record)),
+  ownerEvent:async(_id,key)=>structuredClone(eventRecords.get(key)||null),
   async save(rec,expected,key){if(events.has(key))return structuredClone(records.get(rec.id));
    if((records.get(rec.id)?.version||0)!==expected)throw Object.assign(Error('STALE_VERSION'),{status:409});
-   records.set(rec.id,structuredClone(rec));events.add(key);return structuredClone(rec);},tick:async()=>({due:0})};
+   records.set(rec.id,structuredClone(rec));events.add(key);eventRecords.set(key,structuredClone(rec));return structuredClone(rec);},tick:async()=>({due:0})};
  const seal=async data=>JSON.stringify(data),unseal=async data=>JSON.parse(data);
  return {env,store,records,events,kv,seal,unseal};
 }
@@ -148,4 +149,44 @@ test('health probe uses bounded empty lookup, supported key headers and sanitize
  const notReady=await pipelineHealth(f.env,{fetchFn:async()=>Response.json({code:'PGRST205',message:'internal detail'},{status:404})});
  assert.equal(notReady.status,503);
  const result=await notReady.json();assert.equal(result.reason,'DATABASE_SCHEMA_UNAVAILABLE');assert.doesNotMatch(JSON.stringify(result),/internal detail/);
+});
+
+test('retry after owner commit and response loss replays once; changed intent with same key is rejected',async()=>{
+ const f=fixture(),rec=complete();f.records.set(rec.id,rec);
+ const action={action:'proposal',id:rec.id,expectedVersion:rec.version,requestId:id(),scope:'Primer alcance',exclusions:'Sin cobros',amountCents:60000};
+ const send=data=>{
+  const input=new Request('https://boltech-group.pages.dev/api/leo-pipeline',{method:'POST',headers:{Origin:'https://boltech-group.pages.dev','Content-Type':'application/json'},body:JSON.stringify(data)});
+  return handlePipelineOwner(input,f.env,{...f,ownerRequest:async()=>input,authorize:()=>true});
+ };
+ assert.equal((await send(action)).status,200);
+ const repeat=await send(action);assert.equal(repeat.status,200);assert.equal((await repeat.json()).replayed,true);
+ assert.equal(f.events.size,1);assert.equal(f.records.get(rec.id).version,rec.version+1);
+ const mismatch=await send({...action,scope:'Distinto'});assert.equal(mismatch.status,409);assert.equal((await mismatch.json()).error,'IDEMPOTENCY_MISMATCH');
+ const stale=await send({...action,requestId:id()});assert.equal(stale.status,409);assert.equal((await stale.json()).error,'STALE_VERSION');
+ assert.equal(f.events.size,1);
+});
+
+test('delivery handoff follows a won close, requires an owner and next step, and starts nothing',()=>{
+ let rec=complete();const input={action:'handoff',confirmed:true,responsible:'Equipo de implementación',nextStep:'Preparar reunión de inicio'};
+ assert.throws(()=>pipelineTransition(rec,input),/HANDOFF_REVIEW_REQUIRED/);
+ rec=pipelineTransition(rec,{action:'proposal',scope:'Flujo',exclusions:'Sin pagos',amountCents:60000});
+ rec=pipelineTransition(rec,{action:'approve',confirmed:true,proposalRevision:rec.proposal.revision});
+ rec=pipelineTransition(rec,{action:'close',outcome:'WON',customerAccepted:true,confirmed:true,evidence:'Acta de aceptación aprobada'});
+ const final=pipelineTransition(rec,input);
+ assert.equal(final.closure.paymentVerified,false);assert.equal(final.deliveryHandoff.status,'INTERNAL_PLAN_RECORDED');
+ assert.equal(final.deliveryHandoff.deliveryStarted,false);assert.equal(final.deliveryHandoff.externalMessagesSent,0);
+ assert.throws(()=>pipelineTransition(final,input),/HANDOFF_ALREADY_RECORDED/);
+});
+test('owner list flags matching email and need in current active sample without merging or leaking across unrelated opportunities',async()=>{
+ const f=fixture();
+ const base={...complete(),email:'fixture@example.test'};
+ const duplicate={...complete(),email:' FIXTURE@example.test ',need:'  '+base.need.toUpperCase()+'  '};
+ const separate={...complete(),email:base.email,need:'Otro proceso legítimo'};
+ for(const r of [base,duplicate,separate])f.records.set(r.id,r);
+ const get=new Request('https://boltech-group.pages.dev/api/leo-pipeline');
+ const res=await handlePipelineOwner(get,f.env,{...f,ownerRequest:async()=>get,authorize:()=>true});
+ const data=await res.json();
+ assert.deepEqual(data.records.find(r=>r.id===base.id).duplicateCandidates,[duplicate.id]);
+ assert.deepEqual(data.records.find(r=>r.id===separate.id).duplicateCandidates,[]);
+ assert.equal(f.records.size,3);assert.equal(f.events.size,0);
 });
