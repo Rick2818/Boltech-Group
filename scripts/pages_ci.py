@@ -77,6 +77,11 @@ def target():
         'SUPABASE_URL': 'SUPABASE_URL' in env_vars,
         'SUPABASE_SERVICE_ROLE_KEY': 'SUPABASE_SERVICE_ROLE_KEY' in env_vars,
         'LEO_PIPELINE_ENABLED': 'LEO_PIPELINE_ENABLED' in env_vars,
+        'GEMINI_API_KEY': 'GEMINI_API_KEY' in env_vars,
+        'GOOGLE_GENERATIVE_AI_API_KEY': 'GOOGLE_GENERATIVE_AI_API_KEY' in env_vars,
+        'LEO_NATIVE_CHAT_ENABLED': 'LEO_NATIVE_CHAT_ENABLED' in env_vars,
+        'AZURE_SPEECH_KEY': 'AZURE_SPEECH_KEY' in env_vars,
+        'AZURE_SPEECH_REGION': 'AZURE_SPEECH_REGION' in env_vars,
     }, sort_keys=True))
     cron_url = f'https://api.cloudflare.com/client/v4/accounts/{ACCOUNT}/workers/scripts/boltech-leo-autonomy-cron/schedules'
     try:
@@ -93,7 +98,7 @@ def target():
 
 def activate():
     # Cloudflare documents per-key PATCH: omitted environment keys remain intact.
-    # Only this non-secret feature flag is changed; bindings and payment settings are omitted.
+    # Only the two non-secret feature flags are set; bindings and payment settings are omitted.
     result = target()
     production = (result.get('deployment_configs') or {}).get('production') or {}
     env_vars = production.get('env_vars') or {}
@@ -101,10 +106,16 @@ def activate():
     required = ['LEO_PLATFORM_TOKEN', 'SUPABASE_URL', 'SUPABASE_SERVICE_ROLE_KEY']
     if any(name not in env_vars for name in required) or 'COMMERCE' not in kv:
         raise RuntimeError('Inbound activation blocked: required existing bindings are missing')
+    if not any(name in env_vars for name in ('GEMINI_API_KEY', 'GOOGLE_GENERATIVE_AI_API_KEY')):
+        raise RuntimeError('Native Leo activation blocked: existing Gemini binding is missing')
+    flags = ('LEO_PIPELINE_ENABLED', 'LEO_NATIVE_CHAT_ENABLED')
+    if all((env_vars.get(flag) or {}).get('value') == 'true' for flag in flags):
+        print('Existing inbound and native chat flags already enabled; no configuration change needed')
+        return
     # The pipeline pins the requested CRM endpoint; shared app URL values remain untouched.
     token = os.environ.get('CLOUDFLARE_API_TOKEN', '').strip()
     payload = {'deployment_configs': {'production': {'env_vars': {
-        'LEO_PIPELINE_ENABLED': {'type': 'plain_text', 'value': 'true'}}}}}
+        flag: {'type': 'plain_text', 'value': 'true'} for flag in flags}}}}
     request = urllib.request.Request(
         f'https://api.cloudflare.com/client/v4/accounts/{ACCOUNT}/pages/projects/{PROJECT}',
         data=json.dumps(payload).encode(), method='PATCH',
@@ -116,11 +127,11 @@ def activate():
         updated = json.load(response)
     current = ((updated.get('result') or {}).get('deployment_configs') or {}).get('production') or {}
     current_vars = current.get('env_vars') or {}
-    if updated.get('success') is not True or (current_vars.get('LEO_PIPELINE_ENABLED') or {}).get('value') != 'true':
-        raise RuntimeError('Inbound activation flag was not confirmed')
-    if any(current_vars.get(key) != value for key, value in env_vars.items() if key != 'LEO_PIPELINE_ENABLED') or current.get('kv_namespaces') != production.get('kv_namespaces'):
+    if updated.get('success') is not True or any((current_vars.get(flag) or {}).get('value') != 'true' for flag in flags):
+        raise RuntimeError('Inbound and native chat activation flags were not confirmed')
+    if any(current_vars.get(key) != value for key, value in env_vars.items() if key not in flags) or current.get('kv_namespaces') != production.get('kv_namespaces'):
         raise RuntimeError('Unexpected runtime binding change detected')
-    print('Enabled only LEO_PIPELINE_ENABLED; existing variable names and KV bindings preserved')
+    print('Enabled inbound and native chat flags; existing variable names and KV bindings preserved')
 
 
 def verify():
@@ -160,7 +171,7 @@ def verify():
             pipeline_release = pipeline_health.get('databaseConnected') is True and pipeline_state.get('ready') is True and pipeline_state.get('release') == 'leo-pipeline-20261127-v1' and pipeline_state.get('outboundEnabled') is False
             native_mode_safe = (chat_state.get('engine') == 'CLOUDFLARE_NATIVE_GEMINI_V1'
                 and chat_state.get('outgoingCommercialActions') is False
-                and (chat_state.get('enabled') is False or chat_state.get('configured') is True))
+                and chat_state.get('enabled') is True and chat_state.get('configured') is True)
             # Never send anonymous customer data while checking release routes.
             try:
                 with urllib.request.urlopen(public_request('/api/leo-execute', 'application/json'), timeout=15):

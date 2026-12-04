@@ -82,3 +82,28 @@ test('native timeout returns a specific 504 without leaking credentials or sendi
   assert.equal(JSON.stringify(body).includes('secret-not-for-display'),false);
  }finally{globalThis.fetch=saved;}
 });
+
+test('general and mixed intent are explicitly protected across topic changes, with no external actions', async()=>{
+ const turns=[
+  {language:'es', message:'¿Qué compresión se mide para un problema de motor?', history:[{role:'user',text:'¿Cuánto cuesta el piloto?'}]},
+  {language:'en', message:'Explain the proposal for a school science fair, then tell me about Boltech pricing.'},
+  {language:'es', message:'¿Cómo trabaja Boltech para automatizar una factura?'}
+ ];
+ for(const turn of turns){
+  const response=await handleLeoNativeChat(chat(turn),env,{fetchFn:async(_,init)=>{
+   const payload=JSON.parse(init.body);
+   const prompt=payload.systemInstruction.parts[0].text;
+   assert.match(prompt,/follow changes of subject across turns/);
+   assert.match(prompt,/a matching keyword by itself is not evidence of intent/);
+   assert.match(prompt,/In mixed requests, answer each part on its own merits/);
+   assert.match(prompt,/Only when the user is asking about Boltech/);
+   assert.doesNotMatch(prompt,/Summarize the requested workflow/);
+   assert.equal(payload.contents.at(-1).parts[0].text,turn.message);
+   return Response.json({candidates:[{content:{parts:[{text:'Synthetic test response'}]}}]});
+  }});
+  assert.equal(response.status,200);
+  const body=await response.json();
+  assert.deepEqual(body.authorizedActions,[]);
+  assert.equal(body.externalMessagesSent,0);
+ }
+});
