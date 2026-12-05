@@ -32,7 +32,9 @@ jobs:
             const browser = await chromium.launch({headless:true});
             try {
               const page = await browser.newPage({viewport:{width:390,height:844},isMobile:true,hasTouch:true});
-              const errors=[];
+              const errors=[], submissions=[];
+              const ref='11111111-1111-4111-8111-111111111111';
+              const question={es:'¿Cómo realizás este proceso hoy, paso a paso?',en:'How do you handle this process today, step by step?'};
               page.on('pageerror',e=>errors.push(e.message));
               await page.route('**/*',async route=>{
                 const url=new URL(route.request().url());
@@ -40,7 +42,12 @@ jobs:
                 if(url.pathname==='/sales-agent.html')return route.fulfill({contentType:'text/html; charset=utf-8',body:fs.readFileSync('sales-agent.html','utf8')});
                 if(url.pathname==='/api/leo-owner-session')return route.fulfill({json:{success:true,authenticated:false}});
                 if(url.pathname==='/api/leo-pipeline-status')return route.fulfill({json:{ready:true}});
-                if(url.pathname==='/api/leo-pipeline-session')return route.fulfill({json:{success:true,active:false,questionKey:'need'}});
+                if(url.pathname==='/api/leo-pipeline-session')return route.fulfill({json:submissions.length?{success:true,active:true,questionKey:'currentProcess',question}:{success:true,active:false,questionKey:'need'}});
+                if(url.pathname==='/api/leo-public-intake'){
+                  const body=route.request().postDataJSON();submissions.push(body);
+                  const lang=body.language==='en'?'en':'es';
+                  return route.fulfill({json:{success:true,persistence:'SUPABASE_CONFIRMED',reference:ref,questionKey:'currentProcess',reply:question[lang]}});
+                }
                 return route.fulfill({status:404,json:{success:false}});
               });
               await page.goto('http://localhost:4173/sales-agent.html');
@@ -92,6 +99,25 @@ jobs:
               await text('leo-questionnaire-title','Detailed request');
               assert.equal(await page.locator('#leo-questionnaire [name=budget]').inputValue(),'600');
               assert.equal(await page.locator('[data-question-label=budget]').innerText(),'Budget');
+              await page.locator('#lead-need').fill('Automate quote requests submitted by website.');
+              await page.locator('#lead-save').click();
+              await page.waitForFunction(id=>document.getElementById('lead-receipt').textContent.includes(id),ref);
+              assert.equal(submissions[0].language,'en');
+              await text('lead-receipt','Request received. Reference: '+ref);
+              assert.match(await page.locator('#chat').innerText(),/How do you handle this process today/);
+              await page.reload();
+              await page.waitForFunction(()=>document.getElementById('chat').textContent.includes('How do you handle this process today'));
+              await text('heading','Talk to Leo');
+              assert.equal(await page.locator('#pipeline-consent').isChecked(),true);
+              await page.locator('#lang').click();
+              await page.locator('#lead-intake summary').click();
+              await page.locator('#lead-need').fill('Automatizar solicitudes de cotización del sitio.');
+              await page.locator('#lead-consent').check();
+              await page.locator('#lead-save').click();
+              await page.waitForFunction(id=>document.getElementById('lead-receipt').textContent.includes(id),ref);
+              assert.equal(submissions[1].language,'es');
+              await text('lead-receipt','Solicitud recibida. Referencia: '+ref);
+              assert.match(await page.locator('#chat').innerText(),/¿Cómo realizás este proceso hoy/);
               assert.deepEqual(errors,[]);
               await page.screenshot({path:'leo-detailed-english.png',fullPage:true});
               console.log('PASS: real Chromium, ES/EN/ES, quick/detail, file, consent, owner controls and draft preservation.');

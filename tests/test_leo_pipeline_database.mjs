@@ -71,7 +71,7 @@ test('proposal changes revoke prior approval in SQL and scheduled reminders neve
   assert.equal((await db.query('select status from public.crm_followups')).rows[0].status,'STOPPED');
  }finally{await db.close();}
 });
-test('actual Pages HTTP routes persist to PostgreSQL, encrypt public session, protect review and stop on withdrawal',async()=>{
+test('actual Pages HTTP routes persist to PostgreSQL, encrypt public session, protect review, resume bilingual forms and stop on withdrawal',async()=>{
  const db=await database(),originalFetch=globalThis.fetch,kv=new Map();
  const env={LEO_PIPELINE_ENABLED:'true',SUPABASE_URL:'https://uxwfqhromoicrwzyylbn.supabase.co',SUPABASE_SERVICE_ROLE_KEY:'isolated-service-key-not-production',LEO_PLATFORM_TOKEN:'isolated-owner-key-not-production',
   COMMERCE:{get:async k=>kv.get(k)||null,put:async(k,v)=>kv.set(k,v),delete:async k=>kv.delete(k),list:async()=>({keys:[...kv.keys()].map(name=>({name}))})}};
@@ -106,6 +106,31 @@ test('actual Pages HTTP routes persist to PostgreSQL, encrypt public session, pr
   assert.equal(rec.followups[0].status,'PREPARED');
   const withdraw=await worker.fetch(new Request('https://boltech-group.pages.dev/api?leo_sales=1',{method:'POST',headers:{Origin:'https://boltech-group.pages.dev','Content-Type':'application/json',Cookie:cookie},body:JSON.stringify({message:'retirar consentimiento',messageId:crypto.randomUUID(),pipelineConsent:true,answerTo:'review'})}),env);
   assert.equal(withdraw.status,200);assert.match(withdraw.headers.get('Set-Cookie'),/Max-Age=0/);
-  assert.equal((await db.query('select status from crm_followups')).rows[0].status,'STOPPED');assert.equal(outsideCalls,0);
+  assert.equal((await db.query('select status from crm_followups')).rows[0].status,'STOPPED');
+  const base='https://boltech-group.pages.dev';
+  for(const language of ['es','en']){
+   const formHeaders={Origin:base,'Content-Type':'application/json'};
+   const requestId=crypto.randomUUID();
+   const form={requestId,language,company:'QA workshop '+language,email:'qa-'+language+'@example.test',website:'',consent:true,
+    need:language==='en'?'Automate incoming requests for price quotes.':'Automatizar solicitudes de cotización entrantes.'};
+   const intake=()=>worker.fetch(new Request(base+'/api/leo-public-intake',{method:'POST',headers:formHeaders,body:JSON.stringify(form)}),env);
+   const posted=await intake();assert.equal(posted.status,200);
+   const saved=await posted.json();assert.equal(saved.persistence,'SUPABASE_CONFIRMED');
+   assert.match(saved.reply,language==='en'?/^Saved\. How do you handle/:/^Guardado\. ¿Cómo realizás/);
+   const formCookie=posted.headers.get('Set-Cookie').split(';')[0];
+   assert.equal((await (await intake()).json()).reference,saved.reference);
+   const restored=await worker.fetch(new Request(base+'/api/leo-pipeline-session',{headers:{Cookie:formCookie}}),env);
+   const session=await restored.json();assert.equal(session.active,true);assert.equal(session.questionKey,saved.questionKey);
+   assert.ok(saved.reply.endsWith(session.question[language]));
+   const continued=await worker.fetch(new Request(base+'/api?leo_sales=1',{method:'POST',headers:{...formHeaders,Cookie:formCookie},body:JSON.stringify({
+    language,message:language==='en'?'We register requests in a spreadsheet.':'Registramos las solicitudes en una hoja de cálculo.',
+    messageId:crypto.randomUUID(),pipelineConsent:true,answerTo:session.questionKey})}),env);
+   const next=await continued.json();assert.equal(continued.status,200);assert.equal(next.reference,saved.reference);
+   assert.match(next.reply,language==='en'?/^Saved\. Which tools/:/^Guardado\. ¿Qué herramientas/);
+   const owner=await worker.fetch(new Request(base+'/api/leo-pipeline?id='+saved.reference,{headers:auth}),env);
+   const detail=(await owner.json()).record;assert.equal(detail.id,saved.reference);assert.equal(detail.company,form.company);
+   assert.equal(detail.email,form.email);assert.equal(detail.processedMessageIds.length,2);
+  }
+  assert.equal(outsideCalls,0);
  }finally{globalThis.fetch=originalFetch;await db.close();}
 });
