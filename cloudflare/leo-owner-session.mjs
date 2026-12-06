@@ -45,7 +45,9 @@ export async function ownerRequest(request, env) {
     if (!await lookup(request, env)) return json({success: false, error: 'OWNER_ACCESS_REQUIRED'}, 401);
     const headers = new Headers(request.headers);
     headers.set('Authorization', 'Bearer ' + env.LEO_PLATFORM_TOKEN);
-    return new Request(request, {headers});
+    // Authorizing a session must not consume the original POST body. Private
+    // handlers validate the adapted headers, then read the original payload.
+    return new Request(request.clone(), {headers});
   } catch { return json({success: false, error: 'OWNER_SESSION_UNAVAILABLE'}, 503); }
 }
 export function withoutOwnerCookie(headers) {

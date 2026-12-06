@@ -26,6 +26,104 @@ async function database(){
 function record(){return preparePipelineRecord({id:crypto.randomUUID(),version:1,company:'Isolated fixture',contact:'',source:'LEO_INBOUND_V1',need:'Solicitudes',
   answers:Object.fromEntries(pipelineQuestions.map(([key])=>[key,{value:'Fixture '+key,source:'CUSTOMER_VERBATIM'}])),followups:[],closure:null,consent:{externalFollowupAuthorized:false},processedMessageIds:[]});}
 const save=(db,rec,expected,key)=>db.query('select public.save_leo_inquiry($1::jsonb,$2,$3) as record',[JSON.stringify(rec),expected,key]);
+test('isolated full journey persists browser owner approval, retry-safe closure and internal delivery handoff',async()=>{
+ const db=await database(),originalFetch=globalThis.fetch,kv=new Map();
+ const origin='https://boltech-group.pages.dev';
+ const env={LEO_PIPELINE_ENABLED:'true',SUPABASE_SERVICE_ROLE_KEY:'isolated-service-key-not-production',LEO_PLATFORM_TOKEN:'isolated-owner-key-not-production',
+  COMMERCE:{get:async key=>kv.get(key)||null,put:async(key,value)=>kv.set(key,value),delete:async key=>kv.delete(key),
+   list:async({prefix='',limit=100}={})=>({keys:[...kv.keys()].filter(key=>key.startsWith(prefix)).slice(0,limit).map(name=>({name})),list_complete:true})}};
+ // Only the REST transport is replaced. Requests use the real Pages handlers,
+ // owner cookies, encryption, transitions and PostgreSQL migration in memory.
+ // No request reaches the network or inserts a fixture into production.
+ let blockedExternalCalls=0;
+ globalThis.fetch=async(url,options)=>{
+  const parsed=new URL(url);
+  if(parsed.origin!=='https://uxwfqhromoicrwzyylbn.supabase.co'){blockedExternalCalls++;throw Error('External action forbidden in isolated QA');}
+  let data;
+  if(parsed.pathname.endsWith('/rpc/save_leo_inquiry')){
+   const args=JSON.parse(options.body);
+   data=(await db.query('select public.save_leo_inquiry($1::jsonb,$2,$3) as result',[JSON.stringify(args.p_record),args.p_expected_version,args.p_event_key])).rows[0].result;
+  }else if(parsed.pathname.endsWith('/crm_leads')){
+   const id=parsed.searchParams.get('id')?.slice(3);
+   data=id?(await db.query("select leo_record from public.crm_leads where id=$1 and source='LEO_INBOUND_V1'",[id])).rows:
+    (await db.query("select leo_record from public.crm_leads where source='LEO_INBOUND_V1' order by updated_at desc limit 50")).rows;
+  }else if(parsed.pathname.endsWith('/crm_events')){
+   data=(await db.query('select payload from public.crm_events where entity_type=$1 and entity_id=$2 and idempotency_key=$3 limit 1',[
+    parsed.searchParams.get('entity_type').slice(3),parsed.searchParams.get('entity_id').slice(3),parsed.searchParams.get('idempotency_key').slice(3)])).rows;
+  }else throw Error('Unexpected database route in isolated QA');
+  return Response.json(data);
+ };
+ const request=(path,{body,cookie='',headers={}}={})=>worker.fetch(new Request(origin+path,{
+  method:body?'POST':'GET',headers:{Origin:origin,'Content-Type':'application/json',Cookie:cookie,...headers},
+  ...(body?{body:JSON.stringify(body)}:{})}),env);
+ const json=async(response,status=200)=>{const body=await response.json();assert.equal(response.status,status,JSON.stringify(body));return body;};
+ try{
+  const intake={requestId:crypto.randomUUID(),language:'en',company:'Isolated QA realtor',contact:'QA fixture',email:'qa@example.invalid',website:'',consent:true,
+   need:'Track property inquiries and prepare an internal next step for the owner.'};
+  const first=await request('/api/leo-public-intake',{body:intake});
+  let customerCookie=first.headers.get('Set-Cookie').split(';')[0];
+  const initial=await json(first),id=initial.reference;
+  assert.equal(initial.persistence,'SUPABASE_CONFIRMED');
+  assert.equal((await json(await request('/api/leo-public-intake',{body:intake}))).reference,id);
+  let questionKey=initial.questionKey;
+  const answers={currentProcess:'The owner copies property inquiries into a spreadsheet.',tools:'Website and spreadsheet.',volume:'Five inquiries per day.',
+   goal:'Each inquiry has one owner and a recorded next step.',limits:'Never send messages, make commitments or take payments.',budget:'Unknown.',timeline:'Unknown.',decisionMaker:'Owner.'};
+  for(let step=0;questionKey!=='review'&&step<10;step++){
+   assert.ok(answers[questionKey],questionKey);
+   const response=await request('/api?leo_sales=1',{cookie:customerCookie,body:{language:'en',pipelineConsent:true,
+    answerTo:questionKey,message:answers[questionKey],messageId:crypto.randomUUID()}});
+   customerCookie=response.headers.get('Set-Cookie').split(';')[0];
+   const next=await json(response);assert.equal(next.reference,id);questionKey=next.questionKey;
+  }
+  assert.equal(questionKey,'review');
+  const restored=await json(await request('/api/leo-pipeline-session',{cookie:customerCookie}));
+  assert.equal(restored.active,true);assert.equal(restored.questionKey,'review');
+  await json(await request('/api/leo-pipeline'),401);
+  await json(await request('/api/leo-pipeline',{cookie:customerCookie}),401);
+  const login=await request('/api/leo-owner-session',{body:{},headers:{Authorization:'Bearer '+env.LEO_PLATFORM_TOKEN}});
+  assert.equal((await json(login)).authenticated,true);
+  const ownerCookie=login.headers.get('Set-Cookie').split(';')[0];
+  assert.equal((await json(await request('/api/leo-owner-session',{cookie:ownerCookie}))).authenticated,true);
+  let rec=(await json(await request('/api/leo-pipeline?id='+id,{cookie:ownerCookie}))).record;
+  assert.equal(rec.qualification.status,'READY_FOR_REVIEW');
+  const ownerAction=async(action)=>{
+   const body={id,expectedVersion:rec.version,requestId:crypto.randomUUID(),...action};
+   const result=await json(await request('/api/leo-pipeline',{cookie:ownerCookie,body}));
+   rec=result.record;return body;
+  };
+  await ownerAction({action:'proposal',scope:'Isolated QA: assign each inquiry and prepare its next step.',exclusions:answers.limits,amountCents:99000});
+  const approval=await ownerAction({action:'approve',confirmed:true,proposalRevision:rec.proposal.revision});
+  assert.equal(rec.approval.externalSendAuthorized,false);assert.equal(rec.followups.length,1);
+  await ownerAction({action:'followup',note:'Internal QA reminder only.'});
+  assert.equal(rec.followups.length,2);
+  const closure=await ownerAction({action:'close',outcome:'WON',evidence:'Isolated fixture acceptance, not a real sale.',confirmed:true,customerAccepted:true});
+  assert.equal(rec.status,'CLOSED');assert.equal(rec.closure.paymentVerified,false);
+  assert.ok(rec.followups.every(item=>item.status==='STOPPED'&&item.providerReceipt===null));
+  const handoff=await ownerAction({action:'handoff',confirmed:true,responsible:'Isolated QA delivery owner',nextStep:'Review the fixture scope in this isolated test.'});
+  assert.equal(rec.deliveryHandoff.status,'INTERNAL_PLAN_RECORDED');assert.equal(rec.deliveryHandoff.deliveryStarted,false);
+  assert.equal(rec.deliveryHandoff.externalMessagesSent,0);
+  const version=rec.version,eventCount=(await db.query('select count(*)::int as n from public.crm_events')).rows[0].n;
+  for(const body of [approval,closure,handoff]){
+   const replay=await json(await request('/api/leo-pipeline',{cookie:ownerCookie,body}));
+   assert.equal(replay.replayed,true);assert.equal(replay.record.version,version);
+   assert.equal(replay.record.status,'CLOSED');assert.deepEqual(replay.record.deliveryHandoff,rec.deliveryHandoff);
+  }
+  await json(await request('/api/leo-pipeline',{cookie:ownerCookie,body:{...closure,evidence:'Changed retry payload'}}),409);
+  assert.equal((await db.query('select count(*)::int as n from public.crm_events')).rows[0].n,eventCount);
+  const saved=(await db.query('select leo_record from public.crm_leads where id=$1',[id])).rows[0].leo_record;
+  assert.deepEqual(saved.deliveryHandoff,rec.deliveryHandoff);assert.equal(saved.version,version);
+  for(const table of ['crm_leads','crm_opportunities','crm_proposals','crm_approvals'])
+   assert.equal((await db.query('select count(*)::int as n from public.'+table)).rows[0].n,1,table);
+  assert.equal((await db.query("select count(*)::int as n from public.crm_followups where status='STOPPED'")).rows[0].n,2);
+  const summary=(await json(await request('/api/leo-pipeline?view=sales-summary',{cookie:ownerCookie}))).summary;
+  assert.equal(summary.sampleCount,1);assert.equal(summary.counts.CLOSED_WON,1);assert.equal(summary.actualRevenueVerified,false);
+  await json(await request('/api/leo-pipeline',{cookie:ownerCookie,body:handoff,headers:{Origin:'https://other.example.invalid'}}),403);
+  const logout=await worker.fetch(new Request(origin+'/api/leo-owner-session',{method:'DELETE',headers:{Origin:origin,Cookie:ownerCookie}}),env);
+  assert.equal((await json(logout)).authenticated,false);
+  await json(await request('/api/leo-pipeline',{cookie:ownerCookie}),401);
+  assert.equal(blockedExternalCalls,0);
+ }finally{globalThis.fetch=originalFetch;await db.close();}
+});
 test('actual migration compiles and transactional save projects a qualified inquiry exactly once',async()=>{
  const db=await database();try{
   const rec=record(),key='chat:'+rec.id+':'+crypto.randomUUID();await save(db,rec,0,key);await save(db,rec,0,key);
